@@ -1,0 +1,259 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>站牌改线提示裁剪工具</title>
+<style>
+  :root { color-scheme: light; }
+  * { box-sizing: border-box; }
+  body { font-family: "PingFang SC", "Microsoft YaHei", sans-serif;
+         margin: 0; background: #f4f6f8; color: #222; }
+  header { background: #0d47a1; color: #fff; padding: 14px 22px; }
+  header h1 { font-size: 18px; margin: 0; }
+  header p { margin: 4px 0 0; font-size: 12px; opacity: .85; }
+  main { max-width: 980px; margin: 18px auto; padding: 0 16px 40px; }
+  section { background: #fff; border: 1px solid #dde3ea; border-radius: 8px;
+            padding: 16px 18px; margin-bottom: 16px; }
+  section h2 { font-size: 15px; margin: 0 0 12px; color: #0d47a1; }
+  .row { display: flex; flex-wrap: wrap; gap: 12px 20px; align-items: center; }
+  label { font-size: 13px; color: #444; }
+  input[type=number] { width: 110px; padding: 5px 8px; border: 1px solid #b9c4d0;
+                       border-radius: 5px; font-size: 14px; }
+  input[type=file] { font-size: 13px; }
+  button { background: #0d47a1; color: #fff; border: 0; border-radius: 5px;
+           padding: 8px 22px; font-size: 14px; cursor: pointer; }
+  button:disabled { background: #9db3d4; cursor: not-allowed; }
+  .msg { margin-top: 10px; padding: 9px 12px; border-radius: 5px; font-size: 13px;
+         display: none; white-space: pre-wrap; }
+  .msg.err { display: block; background: #fdecea; color: #b71c1c;
+             border: 1px solid #f5c6c0; }
+  .msg.ok  { display: block; background: #e8f5e9; color: #1b5e20;
+             border: 1px solid #c5e1c8; }
+  .msg.warn{ display: block; background: #fff8e1; color: #8d6e00;
+             border: 1px solid #f0dfa0; }
+  table { border-collapse: collapse; width: 100%; font-size: 13px; margin-top: 8px; }
+  th, td { border: 1px solid #dde3ea; padding: 5px 8px; text-align: center; }
+  th { background: #eef3fa; }
+  tr.bad td { background: #fdecea; color: #b71c1c; font-weight: 600; }
+  tr.tainted td { background: #fff8e1; }
+  .tag { display: inline-block; padding: 1px 7px; border-radius: 9px;
+         font-size: 12px; }
+  .tag.ok { background: #e8f5e9; color: #1b5e20; }
+  .tag.bad { background: #ffcdd2; color: #b71c1c; }
+  .tag.tainted { background: #ffe082; color: #6d4c00; }
+  #preview { max-width: 100%; margin-top: 10px; border: 1px solid #dde3ea;
+             border-radius: 6px; background: repeating-conic-gradient(#eee 0 25%, #fff 0 50%) 0 0/16px 16px; }
+  .hint { font-size: 12px; color: #777; margin-top: 6px; }
+  a.dl { display: inline-block; margin-top: 8px; font-size: 14px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>站牌改线提示裁剪工具</h1>
+  <p>上传非隔行 8 位 RGBA 的 APNG，选出完好的起止帧，导出可独立播放的片段发往另一块屏。</p>
+</header>
+<main>
+  <section>
+    <h2>1. 选择 APNG 文件</h2>
+    <div class="row">
+      <input type="file" id="file" accept=".png,.apng,image/png,image/apng">
+      <span id="summary" class="hint"></span>
+    </div>
+    <div id="fileError" class="msg err"></div>
+    <div id="fileWarn" class="msg warn"></div>
+  </section>
+
+  <section id="frameSection" style="display:none">
+    <h2>2. 帧列表（坏帧与受影响画面已标出）</h2>
+    <div style="overflow-x:auto">
+      <table id="frameTable">
+        <thead>
+          <tr><th>帧号</th><th>区域 (x, y, 宽×高)</th><th>停留</th>
+              <th>显示后处理</th><th>混合方式</th><th>状态</th></tr>
+        </thead>
+        <tbody></tbody>
+      </table>
+    </div>
+    <div class="hint">红色＝帧数据校验失败；黄色＝画面仍受坏帧污染，需等后续好帧整幅覆盖或清理后才恢复。</div>
+  </section>
+
+  <section id="exportSection" style="display:none">
+    <h2>3. 选择首末帧并导出</h2>
+    <div class="row">
+      <label>首帧 <input type="number" id="first" min="1" value="1"></label>
+      <label>末帧 <input type="number" id="last" min="1" value="1"></label>
+      <label>屏端剩余字节 <input type="number" id="remain" min="0" placeholder="例如 524288"></label>
+      <button id="exportBtn">导出 APNG</button>
+    </div>
+    <div id="exportError" class="msg err"></div>
+    <div id="exportResult" class="msg ok"></div>
+    <div>
+      <a id="download" class="dl" style="display:none">⬇ 下载导出的 APNG</a>
+    </div>
+    <img id="preview" style="display:none" alt="导出预览">
+  </section>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+let currentFile = null;
+let frameCount = 0;
+let lastBlobUrl = null;
+let lastSize = null;
+
+function show(el, text, cls) {
+  el.textContent = text || "";
+  el.className = "msg" + (text ? " " + cls : "");
+}
+
+function fmtBytes(n) {
+  if (n >= 1048576) return n.toLocaleString() + " 字节（" + (n / 1048576).toFixed(2) + " MB）";
+  if (n >= 1024) return n.toLocaleString() + " 字节（" + (n / 1024).toFixed(1) + " KB）";
+  return n + " 字节";
+}
+
+$("file").addEventListener("change", async e => {
+  const f = e.target.files[0];
+  resetAll();
+  if (!f) return;
+  currentFile = f;
+  $("summary").textContent = "解析中……";
+  try {
+    const resp = await fetch("/api/inspect", { method: "POST", body: f });
+    const data = await resp.json();
+    if (!resp.ok) {
+      // 魔数错误 / 块长越界 / 截断 / 格式不支持等：说明原因，可换文件继续
+      $("summary").textContent = "";
+      show($("fileError"), "无法解析：" + (data.error || "未知错误") +
+           "\n可重新选择其它文件继续裁剪。", "err");
+      currentFile = null;
+      return;
+    }
+    renderInfo(data);
+    renderFrames(data);
+  } catch (err) {
+    $("summary").textContent = "";
+    show($("fileError"), "网络错误：" + err.message, "err");
+    currentFile = null;
+  }
+});
+
+function renderInfo(d) {
+  frameCount = d.frame_count;
+  let s = "画布 " + d.width + "×" + d.height + "，共 " + d.frame_count + " 帧";
+  if (d.declared_frames !== d.frame_count)
+    s += "（文件头声明 " + d.declared_frames + " 帧，与实测不一致）";
+  s += "，播放次数 " + (d.num_plays === 0 ? "无限循环" : d.num_plays);
+  if (d.bad_frames.length)
+    s += "；坏帧：第 " + d.bad_frames.join("、") + " 帧";
+  $("summary").textContent = s;
+  if (d.default_image_bad)
+    show($("fileWarn"), "提示：独立默认图数据校验失败（不影响动画帧与导出）。", "warn");
+  $("first").value = 1;
+  $("last").value = d.frame_count;
+  $("first").max = d.frame_count;
+  $("last").max = d.frame_count;
+  $("frameSection").style.display = "";
+  $("exportSection").style.display = "";
+}
+
+function renderFrames(d) {
+  const tb = document.querySelector("#frameTable tbody");
+  tb.innerHTML = "";
+  for (const f of d.frames) {
+    const tr = document.createElement("tr");
+    let status, cls = "";
+    if (f.bad) {
+      cls = "bad";
+      status = '<span class="tag bad">数据损坏</span>';
+    } else if (f.tainted) {
+      cls = "tainted";
+      status = '<span class="tag tainted">受第 ' + f.sources.join("、") +
+               ' 帧影响</span>';
+    } else {
+      status = '<span class="tag ok">正常</span>';
+    }
+    tr.className = cls;
+    tr.innerHTML =
+      "<td>" + f.index + "</td>" +
+      "<td>(" + f.x + ", " + f.y + ") " + f.w + "×" + f.h + "</td>" +
+      "<td>" + f.delay_ms + " ms</td>" +
+      "<td>" + f.dispose_name + "</td>" +
+      "<td>" + f.blend_name + "</td>" +
+      "<td>" + status + "</td>";
+    tb.appendChild(tr);
+  }
+}
+
+$("exportBtn").addEventListener("click", async () => {
+  show($("exportError"), "");
+  show($("exportResult"), "");
+  if (!currentFile) { show($("exportError"), "请先选择文件。", "err"); return; }
+  const first = parseInt($("first").value, 10);
+  const last = parseInt($("last").value, 10);
+  if (!Number.isInteger(first) || !Number.isInteger(last) ||
+      first < 1 || last > frameCount || first > last) {
+    show($("exportError"), "首末帧号非法：需满足 1 ≤ 首帧 ≤ 末帧 ≤ " + frameCount, "err");
+    return;
+  }
+  let resp;
+  try {
+    resp = await fetch("/api/export?first=" + first + "&last=" + last,
+                       { method: "POST", body: currentFile });
+  } catch (err) {
+    show($("exportError"), "网络错误：" + err.message, "err");
+    return;
+  }
+  if (!resp.ok) {
+    const data = await resp.json().catch(() => ({ error: "导出失败" }));
+    // 选中坏帧或画面仍受污染：标出坏帧号并拒绝下载
+    show($("exportError"), data.error || "导出失败", "err");
+    return;
+  }
+  const blob = await resp.blob();
+  lastSize = blob.size;
+  if (lastBlobUrl) URL.revokeObjectURL(lastBlobUrl);
+  lastBlobUrl = URL.createObjectURL(blob);
+  const dl = $("download");
+  dl.href = lastBlobUrl;
+  dl.download = "segment_" + first + "-" + last + ".apng";
+  dl.style.display = "";
+  const img = $("preview");
+  img.src = lastBlobUrl;
+  img.style.display = "";
+  showSize();
+});
+
+$("remain").addEventListener("input", () => { if (lastSize !== null) showSize(); });
+
+function showSize() {
+  let text = "成品大小：" + fmtBytes(lastSize);
+  const remain = parseInt($("remain").value, 10);
+  if (Number.isInteger(remain) && remain >= 0 && $("remain").value !== "") {
+    if (lastSize <= remain)
+      text += "\n屏端剩余 " + fmtBytes(remain) + "，装得下，余量 " +
+              fmtBytes(remain - lastSize) + "。";
+    else
+      text += "\n屏端剩余 " + fmtBytes(remain) + "，装不下，超出 " +
+              fmtBytes(lastSize - remain) + "！";
+  } else {
+    text += "\n（填入屏端剩余字节可检查能否装下）";
+  }
+  show($("exportResult"), text, "ok");
+}
+
+function resetAll() {
+  show($("fileError"), ""); show($("fileWarn"), "");
+  show($("exportError"), ""); show($("exportResult"), "");
+  $("summary").textContent = "";
+  $("frameSection").style.display = "none";
+  $("exportSection").style.display = "none";
+  $("download").style.display = "none";
+  $("preview").style.display = "none";
+  frameCount = 0; lastSize = null;
+  if (lastBlobUrl) { URL.revokeObjectURL(lastBlobUrl); lastBlobUrl = null; }
+}
+</script>
+</body>
+</html>
