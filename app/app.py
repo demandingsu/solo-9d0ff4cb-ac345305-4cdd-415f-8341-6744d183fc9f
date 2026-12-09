@@ -19,6 +19,7 @@ import binascii
 import json
 import os
 import struct
+import tempfile
 import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
@@ -396,6 +397,22 @@ def _apply_frame(canvas, cw, fr, pixels):
             canvas[j + 3] = round(oa * 255)
 
 
+def _reset_start(frames, sel_first, cw, ch):
+    """选段起点之前（含选段首帧自身）最近的“整幅直接替换、完好、
+    显示后不恢复上一帧”的帧位置。
+
+    这样的帧会把整张画布与全部污染一次性重置，它之前的帧既不影响
+    选段像素，也不影响污染判定；找不到时从第 1 帧（位置 0）开始。
+    """
+    for i in range(sel_first - 1, -1, -1):
+        fr = frames[i]
+        if (fr["x"] == 0 and fr["y"] == 0 and fr["w"] == cw and fr["h"] == ch
+                and fr["blend_op"] == 0 and fr["dispose_op"] != 2
+                and frame_data_ok(fr)):
+            return i
+    return 0
+
+
 def simulate(ihdr, frames, keep_pixels=False, sel_first=None, sel_last=None):
     """按帧序模拟播放。
 
@@ -405,9 +422,9 @@ def simulate(ihdr, frames, keep_pixels=False, sel_first=None, sel_last=None):
                    "sources": 造成污染的坏帧号列表}
       shots[帧号] = 该帧显示期间整幅画布字节（仅 keep_pixels 且在选段内时）
 
-    keep_pixels 且给定选段时：选段之前最后一个“整幅直接替换”的好帧
+    给定选段时：选段之前最后一个“整幅直接替换”的好帧
     （dispose≠恢复上一帧）会把画布与污染彻底重置，它之前的帧不影响
-    选段判定，直接跳过解码；选段之后的帧同样不解。
+    选段判定，直接跳过；选段之后的帧同样不解。
     """
     cw, ch = ihdr
     canvas = bytearray(cw * ch * 4) if keep_pixels else None
@@ -416,14 +433,8 @@ def simulate(ihdr, frames, keep_pixels=False, sel_first=None, sel_last=None):
     shots = {}
     start = 0
     stop = len(frames)
-    if keep_pixels and sel_first is not None:
-        for i in range(sel_first - 1, -1, -1):
-            fr = frames[i]
-            if (fr["x"] == 0 and fr["y"] == 0 and fr["w"] == cw and fr["h"] == ch
-                    and fr["blend_op"] == 0 and fr["dispose_op"] != 2
-                    and frame_data_ok(fr)):
-                start = i
-                break
+    if sel_first is not None:
+        start = _reset_start(frames, sel_first, cw, ch)
         if sel_last is not None:
             stop = sel_last
     for i, fr in enumerate(frames):
@@ -503,6 +514,78 @@ def encode_apng(cw, ch, sel_frames, shots, num_plays):
             seq += 1
     parts.append(make_chunk(b"IEND", b""))
     return b"".join(parts)
+
+
+def write_png_chunk(sink, typ, data):
+    """把一个 PNG 块直接写入二进制 sink（不在内存拼接整块）。"""
+    sink.write(struct.pack(">I", len(data)))
+    sink.write(typ)
+    sink.write(data)
+    crc = binascii.crc32(typ) & 0xFFFFFFFF
+    crc = binascii.crc32(data, crc) & 0xFFFFFFFF
+    sink.write(struct.pack(">I", crc))
+
+
+def stream_export_apng(cw, ch, frames, first, last, num_plays, sink):
+    """把选段重打包为可独立播放的 APNG，逐块流式写入 sink。
+
+    与 encode_apng 产物语义完全一致：每个输出帧都是整幅画布快照
+    （fcTL 区域为整幅、dispose/blend=0），保留原帧停留时长，
+    默认图（IDAT）即选段首帧，acTL 播放次数沿用原文件。
+
+    内存有界：全程只保留一张整幅画布（cw*ch*4 字节）、当前帧像素与
+    当前一帧的扫描线/压缩数据，不缓存任何帧的整幅快照，因此峰值 RSS
+    与帧数无关——1920×1080、24 帧也不会因导出整段而撑爆屏端/服务内存。
+    调用方应先用 simulate(keep_pixels=False) 完成坏帧/污染校验。
+    """
+    sel_count = last - first + 1
+    start = _reset_start(frames, first, cw, ch)
+    stride = cw * 4
+    canvas = bytearray(cw * ch * 4)
+    saved_pixels = None
+
+    sink.write(PNG_SIG)
+    write_png_chunk(sink, b"IHDR", struct.pack(">IIBBBBB", cw, ch, 8, 6, 0, 0, 0))
+    write_png_chunk(sink, b"acTL", struct.pack(">II", sel_count, num_plays))
+
+    seq = 0
+    out_n = 0
+    for i in range(start, last):
+        fr = frames[i]
+        region = (fr["x"], fr["y"], fr["w"], fr["h"])
+        if fr["dispose_op"] == 2:
+            # 恢复上一帧：先保存该区域被本帧覆盖前的画布内容
+            saved_pixels = _read_region(canvas, cw, region)
+        pixels = decode_frame(fr)
+        if pixels is not None:
+            _apply_frame(canvas, cw, fr, pixels)
+
+        if i >= first - 1:
+            # 该帧显示期间（应用本帧后、dispose 前）的整幅画布即输出画面
+            fctl = struct.pack(">IIIIIHHBB", seq, cw, ch, 0, 0,
+                              fr["delay_num"], fr["delay_den"], 0, 0)
+            seq += 1
+            write_png_chunk(sink, b"fcTL", fctl)
+            scan = bytearray((stride + 1) * ch)
+            for yy in range(ch):
+                dst = yy * (stride + 1)
+                src = yy * stride
+                scan[dst + 1:dst + 1 + stride] = canvas[src:src + stride]
+            comp = zlib.compress(bytes(scan), 9)
+            if out_n == 0:
+                write_png_chunk(sink, b"IDAT", comp)   # 默认图 = 选段首帧
+            else:
+                write_png_chunk(sink, b"fdAT", struct.pack(">I", seq) + comp)
+                seq += 1
+            out_n += 1
+
+        if fr["dispose_op"] == 1:          # 显示后清为背景（透明）
+            _fill_region(canvas, cw, region, 0)
+        elif fr["dispose_op"] == 2:        # 显示后恢复上一帧
+            _write_region(canvas, cw, region, saved_pixels)
+            saved_pixels = None
+
+    write_png_chunk(sink, b"IEND", b"")
 
 
 # ---------------------------------------------------------------- HTTP 服务
@@ -624,12 +707,18 @@ class Handler(BaseHTTPRequestHandler):
         except PngError as e:
             self._send_json(400, {"error": str(e)})
             return
+        del buf                       # 块数据已复制进 frames，及时释放上传缓冲
         n = len(frames)
         if not (1 <= first <= last <= n):
             self._send_json(400, {"error": "选段越界：首末帧需满足 1 ≤ 首帧 ≤ 末帧 ≤ %d" % n})
             return
-        states, shots = simulate(ihdr, frames, keep_pixels=True,
-                                 sel_first=first, sel_last=last)
+
+        cw, ch = ihdr
+        # 第一阶段：只做 CRC/解压校验与污染矩形模拟（不解码像素、不缓存画面），
+        # 坏帧/污染结论与旧整段模拟完全一致；不通过立即返回带坏帧号的 JSON，
+        # 避免在内存不足时走到重型导出而以“网络错误”收场。
+        states, _ = simulate(ihdr, frames, keep_pixels=False,
+                             sel_first=first, sel_last=last)
         bad_in = [frames[i]["index"] for i in range(first - 1, last) if states[i]["bad"]]
         if bad_in:
             self._send_json(400, {
@@ -651,16 +740,40 @@ class Handler(BaseHTTPRequestHandler):
                 "tainted_frames": tainted_in,
             })
             return
-        cw, ch = ihdr
-        out = encode_apng(cw, ch, frames[first - 1:last], shots, actl[1])
-        self.send_response(200)
-        self.send_header("Content-Type", "image/apng")
-        self.send_header("Content-Disposition",
-                         'attachment; filename="segment_%d-%d.apng"' % (first, last))
-        self.send_header("X-Output-Size", str(len(out)))
-        self.send_header("Content-Length", str(len(out)))
-        self.end_headers()
-        self.wfile.write(out)
+
+        # 第二阶段：单画布流式重打包到临时文件，再按实际字节数回送。
+        # 内存峰值与选段帧数无关；Content-Length/X-Output-Size 均为成品真实字节数。
+        tmp = tempfile.TemporaryFile(prefix="apng-segment-")
+        headers_sent = False
+        try:
+            stream_export_apng(cw, ch, frames, first, last, actl[1], tmp)
+            tmp.flush()                       # 落盘后才能拿到真实字节数
+            size = os.fstat(tmp.fileno()).st_size
+            tmp.seek(0)
+            self.send_response(200)
+            self.send_header("Content-Type", "image/apng")
+            self.send_header("Content-Disposition",
+                             'attachment; filename="segment_%d-%d.apng"' % (first, last))
+            self.send_header("X-Output-Size", str(size))
+            self.send_header("Content-Length", str(size))
+            self.end_headers()
+            headers_sent = True
+            while True:
+                chunk = tmp.read(65536)
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+        except (BrokenPipeError, ConnectionResetError):
+            # 客户端已取消下载（例如关掉页面），无需再回应
+            pass
+        except Exception as e:                       # 成品生成/发送中的意外错误
+            if not headers_sent:
+                try:
+                    self._send_json(500, {"error": "导出失败：%s" % e})
+                except Exception:
+                    pass
+        finally:
+            tmp.close()
 
 
 def main():

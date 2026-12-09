@@ -189,6 +189,15 @@ function renderFrames(d) {
 $("exportBtn").addEventListener("click", async () => {
   show($("exportError"), "");
   show($("exportResult"), "");
+  // 新一轮导出先撤掉上一次的成品入口：本次若被拒绝（如选段含末帧坏帧），
+  // 页面上不会残留可下载的整段成品。
+  if (lastBlobUrl) { URL.revokeObjectURL(lastBlobUrl); lastBlobUrl = null; }
+  lastSize = null;
+  const oldDl = $("download");
+  oldDl.style.display = "none";
+  oldDl.removeAttribute("href");
+  const oldImg = $("preview");
+  oldImg.style.display = "none";
   if (!currentFile) { show($("exportError"), "请先选择文件。", "err"); return; }
   const first = parseInt($("first").value, 10);
   const last = parseInt($("last").value, 10);
